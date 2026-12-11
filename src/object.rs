@@ -61,6 +61,30 @@ pub enum Extra {
     PureState(u8),
     /// Interchange node FAttributeStorage: key -> value (type name in `Property::ty`).
     Attributes(Vec<Property>),
+    /// UStringTable payload (FStringTable::Serialize).
+    StringTable(StringTable),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StringTable {
+    pub namespace: String,
+    pub entries: Vec<StringTableEntry>,
+    /// Entry key -> (meta data id, value), in file order.
+    pub metadata: Vec<(String, Vec<(String, String)>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StringTableEntry {
+    pub key: String,
+    pub source: String,
+    /// Only stored in uncooked packages saved since FFortniteMainBranchObjectVersion::AddDevNotesToFText.
+    pub dev_notes: String,
+}
+
+impl StringTable {
+    pub fn metadata_of(&self, key: &str) -> Option<&[(String, String)]> {
+        self.metadata.iter().find(|(k, _)| k == key).map(|(_, m)| m.as_slice())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +227,8 @@ pub fn read_object(pkg: &Package, export_index: usize) -> Object {
             obj.extras.push(Extra::Attributes(read_attribute_storage(&pr, &mut r, end)?));
         } else if class == "DataTable" || class == "CompositeDataTable" || class.ends_with("DataTable") {
             obj.extras.push(Extra::DataTable(read_data_table(&pr, &obj, &mut r, end)?));
+        } else if class == "StringTable" {
+            obj.extras.push(Extra::StringTable(read_string_table(pkg, &mut r)?));
         } else if class == "ObjectRedirector" {
             if r.pos() + 4 <= end {
                 obj.extras.push(Extra::Redirector(r.i32()?));
@@ -423,6 +449,25 @@ fn read_data_table(pr: &PropReader, _obj: &Object, r: &mut Reader, end: usize) -
         rows.push((name, props));
     }
     Ok(rows)
+}
+
+/// FStringTable::Serialize (StringTableCore.cpp).
+fn read_string_table(pkg: &Package, r: &mut Reader) -> Result<StringTable> {
+    let mut st = StringTable { namespace: r.fstring()?, ..Default::default() };
+    let dev_notes = pkg.custom_ver(custom::fortnite_main()) >= custom::FN_ADD_DEV_NOTES_TO_FTEXT && !pkg.is_filter_editor_only();
+    let n = r.count(if dev_notes { 12 } else { 8 })?;
+    for _ in 0..n {
+        let key = r.fstring()?;
+        let source = r.fstring()?;
+        let dev_notes = if dev_notes { r.fstring()? } else { String::new() };
+        st.entries.push(StringTableEntry { key, source, dev_notes });
+    }
+    let n = r.count(8)?;
+    for _ in 0..n {
+        let key = r.fstring()?;
+        st.metadata.push((key, read_string_map(pkg, r)?));
+    }
+    Ok(st)
 }
 
 fn read_string_map(pkg: &Package, r: &mut Reader) -> Result<Vec<(String, String)>> {

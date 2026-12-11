@@ -202,6 +202,31 @@ impl J<'_> {
                     let _ = write!(s, ",\"userPins\":[{}]", parts.join(","));
                 }
                 Extra::PureState(_) => {}
+                Extra::StringTable(st) => {
+                    let entries: Vec<String> = st
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            let notes = if e.dev_notes.is_empty() { String::new() } else { format!(",\"devNotes\":{}", quote(&e.dev_notes)) };
+                            format!("{{\"key\":{},\"source\":{}{notes}}}", quote(&e.key), quote(&e.source))
+                        })
+                        .collect();
+                    let meta: Vec<String> = st
+                        .metadata
+                        .iter()
+                        .map(|(k, kv)| {
+                            let kvs: Vec<String> = kv.iter().map(|(id, v)| format!("{}:{}", quote(id), quote(v))).collect();
+                            format!("{}:{{{}}}", quote(k), kvs.join(","))
+                        })
+                        .collect();
+                    let _ = write!(
+                        s,
+                        ",\"stringTable\":{{\"namespace\":{},\"entries\":[{}],\"metadata\":{{{}}}}}",
+                        quote(&st.namespace),
+                        entries.join(","),
+                        meta.join(",")
+                    );
+                }
                 Extra::Attributes(attrs) => {
                     let _ = write!(s, ",\"attributes\":{}", self.props(attrs));
                 }

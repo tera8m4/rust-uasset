@@ -349,10 +349,32 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// `- Key = "Source"  // dev notes`, meta data indented below its entry.
+    fn write_string_table(&self, out: &mut Out, indent: usize, st: &crate::object::StringTable) {
+        let meta_line = |m: &[(String, String)]| m.iter().map(|(k, v)| format!("{k}={}", self.quote(v))).collect::<Vec<_>>().join(", ");
+        out.line(indent, format!("Namespace: {}", self.quote(&st.namespace)));
+        out.line(indent, format!("Entries ({}):", st.entries.len()));
+        for e in &st.entries {
+            let notes = if e.dev_notes.is_empty() { String::new() } else { format!("  // {}", e.dev_notes.replace('\n', " ")) };
+            out.line(indent, format!("- {} = {}{notes}", e.key, self.quote(&e.source)));
+            if let Some(m) = st.metadata_of(&e.key) {
+                out.line(indent + 1, format!("meta: {}", meta_line(m)));
+            }
+        }
+        let orphans: Vec<_> = st.metadata.iter().filter(|(k, _)| !st.entries.iter().any(|e| &e.key == k)).collect();
+        if !orphans.is_empty() {
+            out.line(indent, "Meta data of missing entries:");
+            for (k, m) in orphans {
+                out.line(indent, format!("- {k}: {}", meta_line(m)));
+            }
+        }
+    }
+
     pub fn write_extras(&self, out: &mut Out, indent: usize, o: &Object) {
         for e in &o.extras {
             match e {
                 Extra::DataTable(_) => {}
+                Extra::StringTable(st) => self.write_string_table(out, indent, st),
                 Extra::Pins(pins) if self.opts.verbose => {
                     out.line(indent, format!("Pins: ({})", pins.len()));
                     for p in pins {
@@ -726,6 +748,16 @@ pub fn render(pkg: &Package, objs: &[Object], opts: &Options) -> String {
             handled = true;
         } else if material::is_material_like(class) {
             material::render(&mut c, &mut out, o);
+            handled = true;
+        } else if class == "StringTable" {
+            c.cover(o.index);
+            out.blank();
+            out.line(0, format!("## StringTable {}", pkg.exports[m].object_name));
+            c.write_props(&mut out, 0, &o.properties);
+            c.write_extras(&mut out, 0, o);
+            for e in &o.errors {
+                out.line(0, format!("!! decode error: {e}"));
+            }
             handled = true;
         } else if o.extras.iter().any(|e| matches!(e, Extra::DataTable(_))) {
             write_data_table(&mut c, &mut out, o);

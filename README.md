@@ -80,6 +80,8 @@ target/release/uasset [OPTIONS] <PATH>...
   connected to any output are listed.
 - **Material instances**: parent, scalar / vector / texture / static switch parameters, overrides.
 - **DataTables**: row struct and one line (or block) per row.
+- **String tables**: namespace and one `Key = "Source"` line per entry, with dev notes (uncooked UE 5.8+
+  packages) as a comment and entry meta data below it; JSON reports them as `stringTable`.
 - **DataAssets and any other asset**: all tagged properties of the main object.
 - **Interchange import data**: the attribute storage of Interchange nodes (source file, factory settings,
   ...) under `Attributes`.
