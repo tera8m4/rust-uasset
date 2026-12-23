@@ -601,3 +601,83 @@ fn mvvm_binding_line() {
     let to_source = binding(vec![("BindingType", Value::Enum("EMVVMBindingMode::OneWayToSource".into()))]);
     assert_eq!(line(to_source), "PlayerVM.Gauge.Value <- Label.Text [OneWayToSource]");
 }
+
+/// Custom nodes become HLSL functions above the material, like the engine compiles them.
+#[test]
+fn material_custom_functions() {
+    use rust_uasset::ast::material::material_to_code;
+    use rust_uasset::object::Object;
+    use rust_uasset::property::{Property, StructValue};
+    use rust_uasset::render::Ctx;
+    let props = |fields: Vec<(&str, Value)>| fields.into_iter().map(|(n, v)| Property::new(n, v)).collect::<Vec<_>>();
+    let st = |fields: Vec<(&str, Value)>| Value::Struct(Box::new(StructValue { type_name: String::new(), fields: props(fields), native: false }));
+    let input = |expr: i32, output: i64| st(vec![("Expression", Value::Object(expr)), ("OutputIndex", Value::Int(output))]);
+    let custom_input = |name: &str, expr: i32| st(vec![("InputName", Value::Name(name.into())), ("Input", input(expr, 0))]);
+    let output = |name: &str, ty: &str| st(vec![("OutputName", Value::Name(name.into())), ("OutputType", Value::Enum(ty.into()))]);
+    let define = st(vec![("DefineName", Value::Str("STEPS".into())), ("DefineValue", Value::Str("4".into()))]);
+    let mix = |a: i32| {
+        vec![
+            ("Description", Value::Str("Mix".into())),
+            ("Code", Value::Str("Mask = A;\r\n\r\nif (A > 0) {\r\n\treturn A;\r\n}\r\nreturn 0;".into())),
+            ("OutputType", Value::Enum("CMOT_Float1".into())),
+            ("Inputs", Value::Array(vec![custom_input("A", a), custom_input("None", 0)])),
+            // unnamed outputs have no output pin
+            ("AdditionalOutputs", Value::Array(vec![output("None", "CMOT_Float1"), output("Mask", "CMOT_Float2")])),
+            ("AdditionalDefines", Value::Array(vec![define.clone()])),
+            ("IncludeFilePaths", Value::Array(vec![Value::Str("/Engine/Private/Common.ush".into())])),
+            ("ShowCode", Value::Bool(true)),
+        ]
+    };
+    let object = |index: i32, class: &str, fields: Vec<(&str, Value)>| Object {
+        index,
+        class: format!("MaterialExpression{class}"),
+        properties: props(fields),
+        extras: vec![],
+        errors: vec![],
+        undecoded: 0,
+        undecoded_preview: String::new(),
+    };
+    let objs = vec![
+        object(1, "Constant", vec![("R", Value::Float(1.0))]),
+        object(2, "Custom", mix(1)),
+        object(3, "Custom", mix(2)),
+        // same name, other code: an expression without `return`, default output type
+        object(4, "Custom", vec![("Description", Value::Str("Mix".into())), ("Code", Value::Str("float3(1, 2, 3)".into()))]),
+    ];
+    let pkg = test_package(&[]);
+    let outputs = [input(3, 0), input(3, 1), input(4, 0)];
+    let outputs: Vec<(String, &Value)> = ["Metallic", "Roughness", "BaseColor"].iter().map(|n| n.to_string()).zip(&outputs).collect();
+    let code = |max_string: usize| {
+        let opts = Options { max_string, ..Options::default() };
+        let c = Ctx { pkg: &pkg, objs: &objs, opts: &opts, covered: HashSet::new() };
+        material_to_code(&c, "M_Test", "material", &outputs, &[1, 2, 3, 4])
+    };
+    let expected = "\
+#define STEPS 4
+#include \"/Engine/Private/Common.ush\"
+hlsl Custom_Mix(A, Mask: inout float2) -> float {
+    Mask = A;
+
+    if (A > 0) {
+    \treturn A;
+    }
+    return 0;
+}
+
+hlsl Custom_Mix2() -> float3 {
+    return float3(1, 2, 3);
+}
+
+material M_Test() {
+    let Mix = Custom_Mix(A: 1.0)
+    let Mix2 = Custom_Mix(A: Mix)
+    let Mix3 = Custom_Mix2()
+    Metallic = Mix2
+    Roughness = Mix2.Mask
+    BaseColor = Mix3
+}
+";
+    assert_eq!(code(0), expected);
+    let short = code(9);
+    assert!(short.contains("    Mask = A;\n    // ...<"), "{short}");
+}

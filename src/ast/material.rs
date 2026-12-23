@@ -26,6 +26,8 @@ pub struct MatBuilder<'a, 'c> {
     pub params: Vec<Stmt>,
     seen_params: HashSet<String>,
     pub body: Vec<Stmt>,
+    /// HLSL functions of Custom nodes: name and the text without the name (before, after).
+    custom_functions: Vec<(String, (String, String))>,
     building: HashSet<i32>,
     roots: Vec<i32>,
 }
@@ -59,6 +61,7 @@ impl<'a, 'c> MatBuilder<'a, 'c> {
             params: vec![],
             seen_params: HashSet::new(),
             body: vec![],
+            custom_functions: vec![],
             building: HashSet::new(),
             roots: root_ids,
         }
@@ -107,6 +110,12 @@ impl<'a, 'c> MatBuilder<'a, 'c> {
             if let Some(Value::Array(outs)) = o.prop("FunctionOutputs") {
                 if let Some(n) = outs.get(idx as usize).and_then(|x| x.as_struct()).and_then(|s| s.get("Output")).and_then(|x| x.as_struct()).and_then(|s| s.get("OutputName")).and_then(|x| x.as_str()) {
                     return n.to_string();
+                }
+            }
+            if o.class == "MaterialExpressionCustom" {
+                // output 0 is the return value, the others are the named additional outputs
+                if let Some((n, _)) = usize::try_from(idx - 1).ok().and_then(|i| custom_outputs(o).into_iter().nth(i)) {
+                    return n;
                 }
             }
             if o.class.contains("TextureSample") {
@@ -181,16 +190,11 @@ impl<'a, 'c> MatBuilder<'a, 'c> {
         self.building.remove(&e);
         let shared = self.uses.get(&e).copied().unwrap_or(0) > 1;
         let is_simple = matches!(ex, Expr::Var(_) | Expr::Lit(_));
-        // Custom nodes always get a variable so their HLSL can be printed next to it.
+        // Custom nodes always get a variable named after their description.
         let custom = o.class == "MaterialExpressionCustom";
         if (shared && !is_simple) || ex.size() > 14 || custom {
             let base = self.name_hint(o);
             let name = self.fresh(&base);
-            if custom {
-                if let Some(Value::Str(code)) = o.prop("Code") {
-                    self.body.push(Stmt::Comment(format!("custom HLSL:\n{}", self.custom_code(code))));
-                }
-            }
             self.body.push(Stmt::Let(vec![name.clone()], ex));
             self.temps.insert(e, name.clone());
             return Expr::var(name);
@@ -210,7 +214,7 @@ impl<'a, 'c> MatBuilder<'a, 'c> {
         let short = o.class.strip_prefix("MaterialExpression").unwrap_or(&o.class);
         match short {
             "MaterialFunctionCall" => o.prop("MaterialFunction").and_then(|v| v.as_object()).map(|i| self.c.name(i)).unwrap_or("call".into()),
-            "Custom" => o.prop("Description").and_then(|v| v.as_str()).unwrap_or("custom").to_string(),
+            "Custom" => custom_description(o).unwrap_or("custom").to_string(),
             _ => {
                 let mut ch = short.chars();
                 match ch.next() {
@@ -346,6 +350,7 @@ impl<'a, 'c> MatBuilder<'a, 'c> {
                 }
                 return Expr::call(ident(&fname), args);
             }
+            "Custom" => return self.custom_call(o),
             "Comment" => return Expr::lit("<comment>"),
             _ => {}
         }
@@ -359,7 +364,7 @@ impl<'a, 'c> MatBuilder<'a, 'c> {
                     consts.insert(format!("Const{}", p.name));
                 }
             } else if let Value::Array(a) = &p.value {
-                // input arrays (Custom node inputs, switch cases ...)
+                // input arrays (switch cases ...)
                 for (i, x) in a.iter().enumerate() {
                     let Some(s) = x.as_struct() else { continue };
                     let label = s.fields.iter().find(|f| matches!(f.value, Value::Name(_) | Value::Str(_))).and_then(|f| f.value.as_str()).map(|s| s.to_string()).unwrap_or(format!("{}{i}", p.name));
@@ -385,25 +390,90 @@ impl<'a, 'c> MatBuilder<'a, 'c> {
             }
             args.push((p.name.clone(), self.lit(&p.value)));
         }
-        let func = match short.as_str() {
-            "Custom" => format!("Custom_{}", ident(o.prop("Description").and_then(|v| v.as_str()).unwrap_or("HLSL"))),
-            _ => short.clone(),
-        };
-        Expr::call(func, args)
+        Expr::call(short, args)
     }
 }
 
 impl MatBuilder<'_, '_> {
+    /// Call of a Custom node; its HLSL is added to `custom_functions`.
+    fn custom_call(&mut self, o: &Object) -> Expr {
+        let mut args = vec![];
+        for (name, inp) in custom_inputs(o) {
+            if let Some(i) = inp.and_then(as_input).filter(|i| i.expr != 0) {
+                let e = self.input(&i);
+                args.push((name, e));
+            }
+        }
+        let text = self.custom_function(o);
+        // Copies of a node share one function.
+        let func = match self.custom_functions.iter().find(|(_, t)| *t == text) {
+            Some((n, _)) => n.clone(),
+            None => {
+                let n = self.fresh(&format!("Custom_{}", custom_description(o).unwrap_or("HLSL")));
+                self.custom_functions.push((n.clone(), text));
+                n
+            }
+        };
+        Expr::call(func, args)
+    }
+
+    /// Text of the function the engine generates for a Custom node (FHLSLMaterialTranslator::CustomExpression),
+    /// split where the function name goes. Input types depend on the connected expressions and are not shown.
+    fn custom_function(&self, o: &Object) -> (String, String) {
+        let mut head = String::new();
+        for d in o.prop("AdditionalDefines").and_then(|v| v.as_array()).unwrap_or(&[]).iter().filter_map(|d| d.as_struct()) {
+            let get = |k: &str| d.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            head.push_str(format!("#define {} {}", get("DefineName"), get("DefineValue")).trim_end());
+            head.push('\n');
+        }
+        for i in o.prop("IncludeFilePaths").and_then(|v| v.as_array()).unwrap_or(&[]).iter().filter_map(|i| i.as_str()) {
+            head.push_str(&format!("#include \"{i}\"\n"));
+        }
+        if let Some(clip) = o.prop("ContainsClipInstruction").and_then(|v| v.as_str()) {
+            head.push_str(&format!("// ContainsClipInstruction: {}\n", clip.rsplit("CMCI_").next().unwrap_or(clip)));
+        }
+        head.push_str("hlsl ");
+
+        let mut params: Vec<String> = custom_inputs(o).iter().map(|(n, _)| ident(n)).collect();
+        params.extend(custom_outputs(o).iter().map(|(n, t)| format!("{}: inout {t}", ident(n))));
+        let ret = o.prop("OutputType").and_then(|v| v.as_str()).map(custom_type).unwrap_or("float3".into());
+        let mut p = Printer::new(0);
+        p.line(&format!("({}) -> {ret} {{", params.join(", ")));
+        p.indent += 1;
+        for l in self.custom_code(o).lines() {
+            if l.trim().is_empty() {
+                p.out.push('\n');
+            } else {
+                p.line(l.trim_end());
+            }
+        }
+        p.indent -= 1;
+        p.line("}");
+        (head, p.out)
+    }
+
     /// HLSL of a Custom node, shortened only by `--max-string`.
-    fn custom_code(&self, code: &str) -> String {
-        let code = code.replace('\r', "");
+    fn custom_code(&self, o: &Object) -> String {
+        let code = match o.prop("Code").and_then(|v| v.as_str()) {
+            Some(c) => c.replace("\r\n", "\n").replace('\r', "\n"),
+            // default of UMaterialExpressionCustom, not saved in the package
+            None => "// The below expression will get compiled\n// into the output of this node\nfloat3(1, 1, 1)".into(),
+        };
+        // Same rule as the engine: code without a `return` is an expression.
+        let code = if code.to_lowercase().contains("return") {
+            code
+        } else {
+            let expr = code.trim();
+            format!("return {expr}{}", if expr.ends_with(';') { "" } else { ";" })
+        };
+        let code = code.trim_end().trim_start_matches('\n');
         let max = self.c.opts.max_string;
         let total = code.chars().count();
         if max == 0 || total <= max {
-            return code;
+            return code.to_string();
         }
         let cut: String = code.chars().take(max).collect();
-        format!("{cut}\n...<{} more chars, use --max-string 0 for all>", total - max)
+        format!("{cut}\n// ...<{} more chars, use --max-string 0 for all>", total - max)
     }
 
     /// Expressions referenced while building the outputs.
@@ -420,6 +490,36 @@ impl MatBuilder<'_, '_> {
         }
         seen
     }
+}
+
+fn custom_description(o: &Object) -> Option<&str> {
+    o.prop("Description").and_then(|v| v.as_str()).filter(|d| !d.trim().is_empty())
+}
+
+/// `CMOT_Float3` -> `float3`
+fn custom_type(t: &str) -> String {
+    match t.rsplit("CMOT_").next().unwrap_or(t) {
+        "Float1" => "float".into(),
+        "MaterialAttributes" => "FMaterialAttributes".into(),
+        t => t.to_lowercase(),
+    }
+}
+
+/// Named inputs of a Custom node; the engine ignores unnamed ones.
+fn custom_inputs(o: &Object) -> Vec<(String, Option<&Value>)> {
+    let items = o.prop("Inputs").and_then(|v| v.as_array()).unwrap_or(&[]);
+    items.iter().filter_map(|i| i.as_struct()).filter_map(|s| Some((custom_pin_name(s.get("InputName"))?, s.get("Input")))).collect()
+}
+
+/// Named additional outputs of a Custom node with their types.
+fn custom_outputs(o: &Object) -> Vec<(String, String)> {
+    let items = o.prop("AdditionalOutputs").and_then(|v| v.as_array()).unwrap_or(&[]);
+    let ty = |v: Option<&Value>| v.and_then(|v| v.as_str()).map(custom_type).unwrap_or("float".into());
+    items.iter().filter_map(|i| i.as_struct()).filter_map(|s| Some((custom_pin_name(s.get("OutputName"))?, ty(s.get("OutputType"))))).collect()
+}
+
+fn custom_pin_name(v: Option<&Value>) -> Option<String> {
+    v.and_then(|v| v.as_str()).filter(|n| !n.is_empty() && *n != "None").map(|n| n.to_string())
 }
 
 fn inputs_of(o: &Object) -> Vec<InputRef> {
@@ -525,6 +625,9 @@ pub fn material_to_code(c: &Ctx, name: &str, kind: &str, outputs: &[(String, &Va
     }
     let f = super::Function { kind: kind.into(), name: name.into(), params, body, ..Default::default() };
     let mut p = Printer::new(0);
+    for (name, (before, after)) in &b.custom_functions {
+        p.out.push_str(&format!("{before}{name}{after}\n"));
+    }
     p.function(&f);
     p.out
 }

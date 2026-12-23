@@ -77,7 +77,22 @@ target/release/uasset [OPTIONS] <PATH>...
   a `!!` warning lists the affected tracks; JSON reports it as `compiledAnimationDifferences`.
 - **Materials / material functions**: settings, comments, parameters and HLSL-like code for every
   connected output (`BaseColor = lerp(...)`); shared expressions become `let`s and expressions not
-  connected to any output are listed.
+  connected to any output are listed. The HLSL of Custom nodes is printed as functions above the
+  material (identical nodes share one) and called from it. Additional outputs are `inout` parameters,
+  read as members of the result (`Mix.Mask`):
+
+  ```
+  hlsl Custom_Mix(A, B, Mask: inout float) -> float3 {
+      Mask = saturate(A.x);
+      return lerp(A, B, Mask);
+  }
+
+  material M_Foo() {
+      let Mix = Custom_Mix(A: Tint, B: float3(1.0, 0.0, 0.0))
+      EmissiveColor = Mix
+      Opacity = Mix.Mask
+  }
+  ```
 - **Material instances**: parent, scalar / vector / texture / static switch parameters, overrides.
 - **DataTables**: row struct and one line (or block) per row.
 - **String tables**: namespace and one `Key = "Source"` line per entry, with dev notes (uncooked UE 5.8+
